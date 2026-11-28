@@ -1,4 +1,4 @@
-// Calibration and validation for the token radar (radar-3).
+// Calibration and validation for the token radar (radar-4).
 //
 // Everything here is computed from the sealed snapshot at build time, so the numbers the
 // dashboard prints are the model's own measurements, never assertions typed in by hand:
@@ -8,14 +8,20 @@
 //     below the median, because a pre-token protocol has not yet proven a token market;
 //   - the validation metrics are leave-one-out: each comp is predicted from a fit that never
 //     saw it, so the miss factors and the range coverage are honest out-of-sample numbers;
+//   - the walk-forward folds are a second held-out test beside leave-one-out: the curve is
+//     fitted on the comps listed up to a cutoff and tested on the comps listed after it, so
+//     the dashboard shows whether the model survives time, not just shuffling;
+//   - the rank bands are 200 bootstrap refits of the comps curve: every ranked row's rank
+//     is recomputed under each refit, and the band is the 10th to 90th percentile of ranks;
 //   - the launch odds come from a logistic model fitted to the same snapshot (traded against
 //     pre-token), scored by 5-fold cross-validation.
 //
 // Nothing here is imported by the dashboard: main.ts runs it once, and the results travel to
 // the page inside data.js. The fit is deterministic (closed-form least squares, fixed-iteration
-// gradient descent, folds by index), so the program's two runs write the same bytes.
+// gradient descent, folds by index, a fixed-seed bootstrap), so the program's two runs write
+// the same bytes.
 
-import { ageDays, isPreToken, launchFeatures, type ModelConstants, type Snapshot, type SnapshotProtocol } from './model.ts';
+import { ageDays, impliedValue, isPreToken, launchFeatures, type ModelConstants, type Snapshot, type SnapshotProtocol } from './model.ts';
 
 /** A traded token clean enough to price against: it trades, is not an exchange, not a versioned
  *  pool, not a bridge or a wrapped or staked product, and holds at least $1M of TVL. */
@@ -272,4 +278,136 @@ export function launchOdds(p: SnapshotProtocol, asOf: string, launch: LaunchMode
   let s = launch.weights[0]!;
   for (let j = 0; j < z.length; j++) s += launch.weights[j + 1]! * z[j]!;
   return sigmoid(s);
+}
+
+/** One walk-forward fold: the curve fitted on the comps listed up to `cutoff`, tested on the
+ *  comps listed after it. The calibration factor comes from the training comps' own
+ *  leave-one-out residuals, so the test set never touches the factor. `bias` is the median
+ *  signed log-ratio of the priced prediction over the real cap: negative means the newer
+ *  listings trade above the old-comps curve. Snapshot figures throughout: the split is on
+ *  listing date only, because the model as deployed always reads the snapshot's figures. */
+export interface WalkForwardFold {
+  miss: number;
+  bias: number;
+  nTrain: number;
+  nTest: number;
+  factor: number;
+}
+
+/** Both walk-forward folds: train on listings up to 2024, test on 2025 and later; then train
+ *  on listings up to June 2025, test on the second half of 2025 and later. */
+export interface WalkForward {
+  a: WalkForwardFold;
+  b: WalkForwardFold;
+}
+
+/** The leave-one-out log-ratios of one comp set, for a fold's own factor. */
+function looLogRatios(comps: SnapshotProtocol[], asOf: string, model: ModelConstants): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < comps.length; i++) {
+    const held = comps[i]!;
+    const rest = comps.filter((_, j) => j !== i);
+    const f = fitLogLog(
+      rest.map((p) => {
+        const m = multipliers(p, asOf, model);
+        return { x: p.tvl_usd, y: p.mcap_usd! / (m.growth * m.maturity * m.chains) };
+      }),
+    );
+    const m = multipliers(held, asOf, model);
+    const pred = Math.exp(f.intercept + f.slope * Math.log(held.tvl_usd)) * m.growth * m.maturity * m.chains;
+    out.push(Math.log(pred / held.mcap_usd!));
+  }
+  return out;
+}
+
+/** The 40th-percentile factor of one set of log-ratios, the model's own pricing level. */
+function factorAt(logRatios: number[], q = 0.4): number {
+  const sorted = [...logRatios].sort((a, b) => a - b);
+  return Math.exp(sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]!);
+}
+
+function walkForwardFold(comps: SnapshotProtocol[], asOf: string, model: ModelConstants, cutoff: string): WalkForwardFold {
+  const train = comps.filter((p) => p.listed_at !== null && p.listed_at <= cutoff);
+  const test = comps.filter((p) => p.listed_at !== null && p.listed_at > cutoff);
+  if (train.length < 10 || test.length < 5) throw new Error(`token radar: walk-forward ${cutoff} has ${train.length} train and ${test.length} test comps`);
+  const factor = factorAt(looLogRatios(train, asOf, model));
+  const f = fitLogLog(
+    train.map((p) => {
+      const m = multipliers(p, asOf, model);
+      return { x: p.tvl_usd, y: p.mcap_usd! / (m.growth * m.maturity * m.chains) };
+    }),
+  );
+  const signed = test.map((p) => {
+    const m = multipliers(p, asOf, model);
+    const pred = Math.exp(f.intercept + f.slope * Math.log(p.tvl_usd)) * m.growth * m.maturity * m.chains * factor;
+    return Math.log(pred / p.mcap_usd!);
+  });
+  const miss = [...signed]
+    .map((v) => Math.max(Math.exp(v), Math.exp(-v)))
+    .sort((a, b) => a - b);
+  const ordered = [...signed].sort((a, b) => a - b);
+  return {
+    miss: miss[Math.floor(miss.length / 2)]!,
+    bias: ordered[Math.floor(ordered.length / 2)]!,
+    nTrain: train.length,
+    nTest: test.length,
+    factor,
+  };
+}
+
+/** The walk-forward validation, from the snapshot alone. */
+export function fitWalkForward(snapshot: Snapshot, model: ModelConstants): WalkForward {
+  const comps = snapshot.protocols.filter(isComp);
+  return {
+    a: walkForwardFold(comps, snapshot.as_of, model, '2024-12-31'),
+    b: walkForwardFold(comps, snapshot.as_of, model, '2025-06-30'),
+  };
+}
+
+/** A fixed-seed generator (mulberry32), so the bootstrap refits are the same on every run. */
+function seededRandom(seed: number): () => number {
+  let s = seed | 0;
+  return () => {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Every ranked row's rank range over `refits` bootstrap refits of the comps curve: each refit
+ *  resamples the comps with replacement, refits the curve, re-scores the ranked rows and
+ *  re-ranks them. The band is the 10th to 90th percentile of a row's ranks across refits, so
+ *  a narrow band is a rank the curve is sure about and a wide one is a rank the data cannot
+ *  pin down. The calibration factor is common to all rows in a refit, so it cannot move a
+ *  rank and is left out; only the slope moves ranks. */
+export function bootstrapRankBands(snapshot: Snapshot, model: ModelConstants, rows: SnapshotProtocol[], refits = 200): Map<string, { lo: number; hi: number }> {
+  const comps = snapshot.protocols.filter(isComp);
+  const rnd = seededRandom(20261121);
+  const ranks = new Map<string, number[]>();
+  for (const p of rows) ranks.set(p.slug, []);
+  for (let k = 0; k < refits; k++) {
+    const sample: SnapshotProtocol[] = [];
+    for (let i = 0; i < comps.length; i++) sample.push(comps[Math.floor(rnd() * comps.length)]!);
+    const f = fitLogLog(
+      sample.map((p) => {
+        const m = multipliers(p, snapshot.as_of, model);
+        return { x: p.tvl_usd, y: p.mcap_usd! / (m.growth * m.maturity * m.chains) };
+      }),
+    );
+    const refitModel: ModelConstants = { ...model, curve_intercept: f.intercept, curve_slope: f.slope };
+    const scored = rows
+      .map((p) => ({ slug: p.slug, implied: impliedValue(p, snapshot.as_of, refitModel).implied }))
+      .sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+    scored.forEach((r, i) => ranks.get(r.slug)!.push(i + 1));
+  }
+  const out = new Map<string, { lo: number; hi: number }>();
+  for (const [slug, rs] of ranks) {
+    const sorted = [...rs].sort((a, b) => a - b);
+    out.set(slug, {
+      lo: sorted[Math.floor(0.1 * (sorted.length - 1))]!,
+      hi: sorted[Math.ceil(0.9 * (sorted.length - 1))]!,
+    });
+  }
+  return out;
 }
