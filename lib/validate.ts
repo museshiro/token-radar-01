@@ -271,6 +271,61 @@ export function fitLaunchOdds(snapshot: Snapshot): LaunchModel {
   };
 }
 
+/** The Brier score of the launch odds: out-of-fold probability error against its base rate. */
+export interface BrierScore {
+  odds: number;
+  base: number;
+  n: number;
+  folds: number;
+}
+
+/** The launch odds' Brier score, from the same 5-fold split by index that scores the launch
+ *  accuracy: each fold's model never sees its fold, and the probabilities it gives that fold
+ *  are the ones scored. The base rate is p-bar times one minus p-bar, with p-bar the mean
+ *  of the launched labels. */
+export function fitBrier(snapshot: Snapshot): BrierScore {
+  const rows: { p: SnapshotProtocol; y: number }[] = [];
+  for (const p of snapshot.protocols) {
+    if (isComp(p)) rows.push({ p, y: 1 });
+    else if (isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name)) rows.push({ p, y: 0 });
+  }
+  if (rows.length < 20) throw new Error(`token radar: ${rows.length} launch examples is too few to score`);
+  const raw = rows.map((r) => launchFeatures(r.p, snapshot.as_of));
+  const d = raw[0]!.length;
+  const mean = Array.from({ length: d }, (_, j) => raw.reduce((s, r) => s + r[j]!, 0) / raw.length);
+  const sd = Array.from({ length: d }, (_, j) => {
+    const v = raw.reduce((s, r) => s + (r[j]! - mean[j]!) * (r[j]! - mean[j]!), 0) / raw.length;
+    return Math.sqrt(v) || 1;
+  });
+  const features = raw.map((r) => r.map((v, j) => (v - mean[j]!) / sd[j]!));
+  const labels = rows.map((r) => r.y);
+  const probs = new Array<number>(features.length).fill(0);
+  for (let fold = 0; fold < 5; fold++) {
+    const testIdx: number[] = [];
+    const trainIdx: number[] = [];
+    for (let i = 0; i < features.length; i++) (i % 5 === fold ? testIdx : trainIdx).push(i);
+    const w = fitLogistic(
+      trainIdx.map((i) => features[i]!),
+      trainIdx.map((i) => labels[i]!),
+    );
+    for (const i of testIdx) {
+      let z = w[0]!;
+      for (let j = 0; j < d; j++) z += w[j + 1]! * features[i]![j]!;
+      probs[i] = sigmoid(z);
+    }
+  }
+  let sq = 0;
+  let ySum = 0;
+  for (let i = 0; i < probs.length; i++) {
+    const e = probs[i]! - labels[i]!;
+    sq += e * e;
+    ySum += labels[i]!;
+  }
+  const n = probs.length;
+  const pBar = ySum / n;
+  return { odds: sq / n, base: pBar * (1 - pBar), n, folds: 5 };
+}
+
 /** One protocol's launch odds under a fitted launch model, 0 to 1. */
 export function launchOdds(p: SnapshotProtocol, asOf: string, launch: LaunchModel): number {
   const raw = launchFeatures(p, asOf);
@@ -362,6 +417,147 @@ export function fitWalkForward(snapshot: Snapshot, model: ModelConstants): WalkF
     a: walkForwardFold(comps, snapshot.as_of, model, '2024-12-31'),
     b: walkForwardFold(comps, snapshot.as_of, model, '2025-06-30'),
   };
+}
+
+/** One term switched off: its multiplier is pinned to 1 while the other terms still apply. */
+export interface AblationFlags {
+  growthOff: boolean;
+  maturityOff: boolean;
+  chainsOff: boolean;
+  calibOff: boolean;
+}
+
+/** One ablation row: a variant's miss on LOO and on both walk-forward folds. */
+export interface AblationRow {
+  key: string;
+  label: string;
+  loo: number;
+  wfA: number;
+  wfB: number;
+  verdict: string;
+}
+
+/** The multipliers with one term neutralised, for one ablation variant. */
+function ablatedMultipliers(p: SnapshotProtocol, asOf: string, model: ModelConstants, flags: AblationFlags): { growth: number; maturity: number; chains: number } {
+  const m = multipliers(p, asOf, model);
+  return {
+    growth: flags.growthOff ? 1 : m.growth,
+    maturity: flags.maturityOff ? 1 : m.maturity,
+    chains: flags.chainsOff ? 1 : m.chains,
+  };
+}
+
+/** Least squares on log-log, for the ablation refits. */
+function ablationFit(pairs: { x: number; y: number }[]): { intercept: number; slope: number } {
+  const n = pairs.length;
+  let sx = 0;
+  let sy = 0;
+  for (const q of pairs) {
+    sx += Math.log(q.x);
+    sy += Math.log(q.y);
+  }
+  const mx = sx / n;
+  const my = sy / n;
+  let num = 0;
+  let den = 0;
+  for (const q of pairs) {
+    const dx = Math.log(q.x) - mx;
+    num += dx * (Math.log(q.y) - my);
+    den += dx * dx;
+  }
+  const slope = den === 0 ? 0 : num / den;
+  return { intercept: my - slope * mx, slope };
+}
+
+/** The leave-one-out log-ratios of one comp set under one ablation variant. */
+function ablationLoo(comps: SnapshotProtocol[], asOf: string, model: ModelConstants, flags: AblationFlags): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < comps.length; i++) {
+    const held = comps[i]!;
+    const rest = comps.filter((_, j) => j !== i);
+    const f = ablationFit(
+      rest.map((p) => {
+        const m = ablatedMultipliers(p, asOf, model, flags);
+        return { x: p.tvl_usd, y: p.mcap_usd! / (m.growth * m.maturity * m.chains) };
+      }),
+    );
+    const hm = ablatedMultipliers(held, asOf, model, flags);
+    const pred = Math.exp(f.intercept + f.slope * Math.log(held.tvl_usd)) * hm.growth * hm.maturity * hm.chains;
+    out.push(Math.log(pred / held.mcap_usd!));
+  }
+  return out;
+}
+
+/** The 40th-percentile factor of one set of log-ratios, the variant's own pricing level. */
+function ablationFactor(logRatios: number[]): number {
+  const sorted = [...logRatios].sort((a, b) => a - b);
+  return Math.exp(sorted[Math.min(sorted.length - 1, Math.floor(0.4 * sorted.length))]!);
+}
+
+/** The median miss of one comp set under one variant, with the variant's own factor applied. */
+function ablationLooMiss(comps: SnapshotProtocol[], asOf: string, model: ModelConstants, flags: AblationFlags): number {
+  const ratios = ablationLoo(comps, asOf, model, flags);
+  const factor = flags.calibOff ? 1 : ablationFactor(ratios);
+  const miss = ratios
+    .map((r) => {
+      const v = Math.exp(r) * factor;
+      return Math.max(v, 1 / v);
+    })
+    .sort((a, b) => a - b);
+  return miss[Math.floor(miss.length / 2)]!;
+}
+
+/** One walk-forward fold under one variant: train to the cutoff, test after it. */
+function ablationFold(comps: SnapshotProtocol[], asOf: string, model: ModelConstants, flags: AblationFlags, cutoff: string): number {
+  const train = comps.filter((p) => p.listed_at !== null && p.listed_at <= cutoff);
+  const test = comps.filter((p) => p.listed_at !== null && p.listed_at > cutoff);
+  if (train.length < 10 || test.length < 5) throw new Error(`token radar: ablation walk-forward ${cutoff} has ${train.length} train and ${test.length} test comps`);
+  const factor = flags.calibOff ? 1 : ablationFactor(ablationLoo(train, asOf, model, flags));
+  const f = ablationFit(
+    train.map((p) => {
+      const m = ablatedMultipliers(p, asOf, model, flags);
+      return { x: p.tvl_usd, y: p.mcap_usd! / (m.growth * m.maturity * m.chains) };
+    }),
+  );
+  const miss = test
+    .map((p) => {
+      const m = ablatedMultipliers(p, asOf, model, flags);
+      const pred = Math.exp(f.intercept + f.slope * Math.log(p.tvl_usd)) * m.growth * m.maturity * m.chains * factor;
+      const v = Math.log(pred / p.mcap_usd!);
+      return Math.max(Math.exp(v), Math.exp(-v));
+    })
+    .sort((a, b) => a - b);
+  return miss[Math.floor(miss.length / 2)]!;
+}
+
+/** The per-term ablation: the full model beside one variant per term, each refitted from
+ *  scratch on LOO and on both walk-forward folds with that term neutralised (=1). The full
+ *  row uses the same miss definition as the dashboard's KPI chips, so it must match them. */
+export function fitAblation(snapshot: Snapshot, model: ModelConstants): AblationRow[] {
+  const comps = snapshot.protocols.filter(isComp);
+  const off = (growthOff: boolean, maturityOff: boolean, chainsOff: boolean, calibOff: boolean): AblationFlags => ({ growthOff, maturityOff, chainsOff, calibOff });
+  const variants: { key: string; label: string; flags: AblationFlags }[] = [
+    { key: 'full', label: 'full model', flags: off(false, false, false, false) },
+    { key: 'growth', label: '− growth', flags: off(true, false, false, false) },
+    { key: 'maturity', label: '− maturity', flags: off(false, true, false, false) },
+    { key: 'chains', label: '− chains', flags: off(false, false, true, false) },
+    { key: 'calibration', label: '− calibration', flags: off(false, false, false, true) },
+  ];
+  const rows: AblationRow[] = variants.map((v) => ({
+    key: v.key,
+    label: v.label,
+    loo: ablationLooMiss(comps, snapshot.as_of, model, v.flags),
+    wfA: ablationFold(comps, snapshot.as_of, model, v.flags, '2024-12-31'),
+    wfB: ablationFold(comps, snapshot.as_of, model, v.flags, '2025-06-30'),
+    verdict: 'baseline',
+  }));
+  const full = rows[0]!;
+  for (const r of rows.slice(1)) {
+    const looBetter = r.loo < full.loo;
+    const wfBetter = r.wfA < full.wfA || r.wfB < full.wfB;
+    r.verdict = looBetter && wfBetter ? 'drop' : wfBetter ? 'trade-off' : 'keep';
+  }
+  return rows;
 }
 
 /** A fixed-seed generator (mulberry32), so the bootstrap refits are the same on every run. */
