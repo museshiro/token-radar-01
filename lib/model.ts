@@ -106,7 +106,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -142,6 +142,49 @@ export interface Validation {
   wf_b_bias: number;
   wf_b_n_train: number;
   wf_b_n_test: number;
+  ablation: AblationRow[];
+  brier: BrierScore;
+}
+
+/** One ablation row: a variant's miss on LOO and on both walk-forward folds. */
+export interface AblationRow {
+  key: string;
+  label: string;
+  loo: number;
+  wfA: number;
+  wfB: number;
+  verdict: string;
+}
+
+/** The Brier score of the launch odds: out-of-fold probability error against its base rate. */
+export interface BrierScore {
+  odds: number;
+  base: number;
+  n: number;
+  folds: number;
+}
+
+/** One set-aside bucket in the coverage strip: its short label and its count. */
+export interface CoverageBucket {
+  label: string;
+  count: number;
+}
+
+/** The snapshot's coverage funnel: total in, ranked, watchlist hit, and the set-aside split. */
+export interface Coverage {
+  total: number;
+  ranked: number;
+  rankedPct: number;
+  watchlist: { hit: number; max: number };
+  setAside: number;
+  breakdown: CoverageBucket[];
+}
+
+/** The checksums the dashboard prints: the first 12 hex of each file's sha256, and the rows. */
+export interface Checksums {
+  snapshot: string;
+  board: string;
+  rows: number;
 }
 
 /** The launch model the dashboard scores with: a logistic regression's weights and the
@@ -275,6 +318,8 @@ export interface RadarData {
   live_size: number;
   validation: Validation;
   set_aside: SetAside;
+  checksums: Checksums;
+  coverage: Coverage;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -682,6 +727,31 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants, validation
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const setAside = setAsideBreakdown(snapshot, new Set(board.map((r) => r.slug)));
+  const coverLabels = ['tokenised', 'token record no mcap', 'wrapped/staked/bridged', 'exchange', 'versioned pool', 'below floor'];
+  const coverReasons = [
+    'already has a token that trades',
+    'records a token but no market cap',
+    'a bridge, wrapped or staked product',
+    'an exchange, not a protocol to farm',
+    'a versioned pool of another protocol',
+    'below the floor, outside the early radar',
+  ];
+  const breakdown: CoverageBucket[] = coverReasons.map((reason, i) => ({
+    label: coverLabels[i]!,
+    count: setAside.reasons.find((r) => r.reason === reason)?.count ?? 0,
+  }));
+  const setAsideCount = breakdown.reduce((s, b) => s + b.count, 0);
+  if (setAsideCount !== setAside.total - setAside.ranked) {
+    throw new Error(`token radar: set-aside breakdown sums to ${setAsideCount}, expected ${setAside.total - setAside.ranked}`);
+  }
+  const coverage: Coverage = {
+    total: setAside.total,
+    ranked: board.length,
+    rankedPct: (100 * board.length) / setAside.total,
+    watchlist: { hit: board.filter((r) => snapshot.watchlist.includes(r.slug)).length, max: snapshot.watchlist.length },
+    setAside: setAside.total - board.length,
+    breakdown,
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -694,6 +764,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants, validation
     live_size: live.length,
     validation,
     set_aside: setAside,
+    checksums: { snapshot: '', board: '', rows: board.length },
+    coverage,
     rows: board.map((r) => radarRow(r, snapshot.watchlist.includes(r.slug))),
     live,
   };
