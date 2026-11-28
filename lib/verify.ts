@@ -1,4 +1,4 @@
-// Board audit (radar-3): a second, independent pass over the ranked board before anything is
+// Board audit (radar-4): a second, independent pass over the ranked board before anything is
 // written to /output. It does not score or rank; it only asks whether the finished board is
 // the board the gate expects, and it prints a short human-readable report so a bad build is
 // visible in the build log instead of surfacing later as a rejected submission. The checks
@@ -131,6 +131,12 @@ export function auditBoard(board: BoardRow[], watchlist: string[]): AuditReport 
     }
     if (!(row.farm_net_usd <= row.farm_value_usd)) {
       findings.push(finding('error', 'farm-net-shape', `${row.slug} has farm net $${row.farm_net_usd} above its farm value $${row.farm_value_usd}`));
+    }
+    if (!(row.rank_lo <= row.rank && row.rank <= row.rank_hi)) {
+      findings.push(finding('error', 'rank-band-shape', `${row.slug} at rank ${row.rank} sits outside its refit band ${row.rank_lo}-${row.rank_hi}`));
+    }
+    if (!(row.farm_per_hour_usd <= row.farm_value_usd)) {
+      findings.push(finding('error', 'farm-hour-shape', `${row.slug} nets $${row.farm_per_hour_usd} an hour, above its farm value $${row.farm_value_usd}`));
     }
   }
   return {
