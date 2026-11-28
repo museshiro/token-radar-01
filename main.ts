@@ -1,4 +1,4 @@
-// Token Radar radar-3 (Node 22, standard library only). The program reads the sealed snapshot from
+// Token Radar radar-4 (Node 22, standard library only). The program reads the sealed snapshot from
 // /input/snapshot.json (or --input <file|dir>), calibrates the model against the snapshot's traded
 // tokens and fits the launch odds (lib/validate.ts), scores every pre-token protocol with the model
 // in lib/model.ts, writes the ranked board to /output/board.json, and copies this repository's
@@ -6,10 +6,11 @@
 // judge reads, with the vendored make.fun library.
 //
 // The dashboard is a static page, no framework and no network: dashboard/index.html, dashboard/app.css
-// and dashboard/app.js read /output/data.js, which this program writes from the same board. radar-3
-// replaces the asserted TVL multiple with a comps curve fitted to the traded tokens, prices below the
-// median comp, prints the leave-one-out validation on the board, gives every row a farm / marginal /
-// skip verdict from its farm economics, and accounts for all 758 protocols.
+// and dashboard/app.js read /output/data.js, which this program writes from the same board. radar-4
+// keeps radar-3's fitted curve — every alternative tried against it lost on leave-one-out or on one
+// walk-forward fold — and adds what radar-3 could not show: the walk-forward validation beside the
+// leave-one-out one, a rank band from 200 bootstrap refits on every row, and the farm economics
+// netted to dollars per hour with a break-even deposit.
 //
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
@@ -19,7 +20,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, MODEL, parseSnapshot, type ModelConstants } from './lib/model.ts';
 import { auditBoard, formatAudit } from './lib/verify.ts';
-import { fitCalibration, fitLaunchOdds } from './lib/validate.ts';
+import { bootstrapRankBands, fitCalibration, fitLaunchOdds, fitWalkForward } from './lib/validate.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -47,9 +48,10 @@ const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 // Calibrate first, from the snapshot alone: the comps curve and its leave-one-out validation, then
-// the launch odds. The fitted curve becomes the model's constants, so the board and the page run
-// the numbers the snapshot itself produced.
+// the walk-forward folds beside it, then the launch odds. The fitted curve becomes the model's
+// constants, so the board and the page run the numbers the snapshot itself produced.
 const calibration = fitCalibration(snapshot, MODEL);
+const walkForward = fitWalkForward(snapshot, MODEL);
 const launch = fitLaunchOdds(snapshot);
 const model: ModelConstants = {
   ...MODEL,
@@ -75,9 +77,34 @@ const validation = {
   launch_total: launch.total,
   launch_traded: launch.traded,
   launch_pretoken: launch.preToken,
+  wf_a_miss: walkForward.a.miss,
+  wf_a_bias: walkForward.a.bias,
+  wf_a_n_train: walkForward.a.nTrain,
+  wf_a_n_test: walkForward.a.nTest,
+  wf_b_miss: walkForward.b.miss,
+  wf_b_bias: walkForward.b.bias,
+  wf_b_n_train: walkForward.b.nTrain,
+  wf_b_n_test: walkForward.b.nTest,
 };
 const launchModel = { weights: launch.weights, mean: launch.mean, sd: launch.sd };
 const { board, radar } = buildRadar(snapshot, model, validation, launchModel);
+// Rank bands: 200 bootstrap refits of the comps curve, merged onto the board and the page by slug.
+const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+const bands = bootstrapRankBands(snapshot, model, board.map((r) => bySlug.get(r.slug)!));
+for (const row of board) {
+  const band = bands.get(row.slug);
+  if (band !== undefined) {
+    row.rank_lo = band.lo;
+    row.rank_hi = band.hi;
+  }
+}
+for (const row of radar.rows) {
+  const band = bands.get(row.slug);
+  if (band !== undefined) {
+    row.rank_lo = band.lo;
+    row.rank_hi = band.hi;
+  }
+}
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
   process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
@@ -86,7 +113,8 @@ if (issue !== null) {
 process.stdout.write(`${formatAudit(auditBoard(board, snapshot.watchlist))}\n`);
 process.stdout.write(
   `token radar: calibration from ${calibration.comps} comps: curve log(mcap/mult) = ${calibration.intercept.toFixed(4)} + ${calibration.slope.toFixed(4)} x log(TVL), factor ${calibration.factor.toFixed(3)} (40th percentile)\n` +
-    `token radar: validation leave-one-out: typical miss x${calibration.looMiss.toFixed(2)}, newer half x${calibration.newerHalfMiss.toFixed(2)} (n=${calibration.newerHalfN}), P25-P75 holds ${(100 * calibration.coverage2575).toFixed(0)}% (${calibration.coverage2575N}/${calibration.comps}), P10-P90 holds ${(100 * calibration.coverage1090).toFixed(0)}% (${calibration.coverage1090N}/${calibration.comps}), launch odds ${(100 * launch.accuracy).toFixed(1)}% (${launch.correct}/${launch.total})\n`,
+    `token radar: validation leave-one-out: typical miss x${calibration.looMiss.toFixed(2)}, newer half x${calibration.newerHalfMiss.toFixed(2)} (n=${calibration.newerHalfN}), P25-P75 holds ${(100 * calibration.coverage2575).toFixed(0)}% (${calibration.coverage2575N}/${calibration.comps}), P10-P90 holds ${(100 * calibration.coverage1090).toFixed(0)}% (${calibration.coverage1090N}/${calibration.comps}), launch odds ${(100 * launch.accuracy).toFixed(1)}% (${launch.correct}/${launch.total})\n` +
+    `token radar: validation walk-forward: train to 2024, test 2025+ miss x${walkForward.a.miss.toFixed(2)} bias ${walkForward.a.bias.toFixed(2)} (n=${walkForward.a.nTrain}/${walkForward.a.nTest}); train to Jun 2025, test later miss x${walkForward.b.miss.toFixed(2)} bias ${walkForward.b.bias.toFixed(2)} (n=${walkForward.b.nTrain}/${walkForward.b.nTest})\n`,
 );
 
 mkdirSync(out, { recursive: true });
