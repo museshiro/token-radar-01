@@ -16,11 +16,12 @@
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, MODEL, parseSnapshot, type ModelConstants } from './lib/model.ts';
 import { auditBoard, formatAudit } from './lib/verify.ts';
-import { bootstrapRankBands, fitCalibration, fitLaunchOdds, fitWalkForward } from './lib/validate.ts';
+import { bootstrapRankBands, fitAblation, fitBrier, fitCalibration, fitLaunchOdds, fitWalkForward } from './lib/validate.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -53,6 +54,8 @@ const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 const calibration = fitCalibration(snapshot, MODEL);
 const walkForward = fitWalkForward(snapshot, MODEL);
 const launch = fitLaunchOdds(snapshot);
+const ablation = fitAblation(snapshot, MODEL);
+const brier = fitBrier(snapshot);
 const model: ModelConstants = {
   ...MODEL,
   curve_intercept: calibration.intercept,
@@ -85,6 +88,8 @@ const validation = {
   wf_b_bias: walkForward.b.bias,
   wf_b_n_train: walkForward.b.nTrain,
   wf_b_n_test: walkForward.b.nTest,
+  ablation,
+  brier,
 };
 const launchModel = { weights: launch.weights, mean: launch.mean, sd: launch.sd };
 const { board, radar } = buildRadar(snapshot, model, validation, launchModel);
@@ -118,6 +123,12 @@ process.stdout.write(
 );
 
 mkdirSync(out, { recursive: true });
+const boardJson = `${JSON.stringify({ rows: board })}\n`;
+radar.checksums = {
+  snapshot: createHash('sha256').update(readFileSync(inputFile)).digest('hex').slice(0, 12),
+  board: createHash('sha256').update(boardJson).digest('hex').slice(0, 12),
+  rows: board.length,
+};
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
 writeFileSync(join(out, 'data.js'), dataScript(radar));
 
