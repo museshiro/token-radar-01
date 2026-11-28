@@ -355,10 +355,36 @@
         kpi('Walk-forward miss', 'x' + v.wf_a_miss.toFixed(2) + ' / x' + v.wf_b_miss.toFixed(2), 'train ≤2024 / ≤Jun 2025, test newer'),
         kpi('In P25-P75, held out', Math.round(v.coverage_2575 * 100) + '%', v.coverage_2575_n + ' of ' + v.comps + ' comps'),
         kpi('In P10-P90, held out', Math.round(v.coverage_1090 * 100) + '%', v.coverage_1090_n + ' of ' + v.comps + ' comps'),
-        kpi('Launch odds, held out', Math.round(v.launch_accuracy * 100) + '%', v.launch_correct + ' of ' + v.launch_total + ' right, 5-fold')
+        kpi('Launch odds, held out', Math.round(v.launch_accuracy * 100) + '%', v.launch_correct + ' of ' + v.launch_total + ' right, 5-fold'),
+        kpi('Launch odds Brier', v.brier.odds.toFixed(3) + ' vs base ' + v.brier.base.toFixed(3), '5-fold out-of-fold, n=' + v.brier.n)
       ),
       el('p', { class: 'sub', text: 'A P25-P75 band should hold the real cap about half the time. Walk-forward trains on older listings and tests on newer ones, which run ' + Math.exp(-v.wf_a_bias).toFixed(1) + 'x above the old-comps curve, so its miss is wider than leave-one-out: the honest spread, not the flattering one. Ranges on every row are the model\u2019s own miss spread.' })
     );
+  }
+
+  function checksumStrip() {
+    var c = DATA.checksums;
+    return el('div', { class: 'strip strip-ck', text: 'Checksum \u00b7 snapshot sha256 ' + c.snapshot + ' \u00b7 board.json sha256 ' + c.board + ' \u00b7 ' + c.rows + ' rows \u00b7 same bytes on re-run' });
+  }
+
+  function ablationTable() {
+    var a = DATA.validation.ablation;
+    function cell(v) { return el('td', { class: 'num', text: '\u00d7' + v.toFixed(2) }); }
+    return el('section', { class: 'panel ablation', 'aria-label': 'Ablation' },
+      el('h2', { text: 'Ablation \u2014 neutralise one term (=1), refit LOO + both folds' }),
+      el('table', null,
+        el('thead', null, el('tr', null, el('th', { text: 'Variant' }), el('th', { text: 'LOO miss' }), el('th', { text: 'WF-A miss' }), el('th', { text: 'WF-B miss' }), el('th', { text: 'Read' }))),
+        el('tbody', null, a.map(function (r) {
+          return el('tr', null, el('td', { text: r.label }), cell(r.loo), cell(r.wfA), cell(r.wfB), el('td', { text: r.verdict }));
+        }))
+      )
+    );
+  }
+
+  function coverageStrip() {
+    var c = DATA.coverage;
+    var parts = c.breakdown.map(function (b) { return b.count + ' ' + b.label; }).join(' \u00b7 ');
+    return el('div', { class: 'strip strip-cov', text: 'Coverage \u00b7 ' + c.total + ' in snapshot \u00b7 ' + c.ranked + ' ranked (' + c.rankedPct.toFixed(1) + '%) \u00b7 ' + c.watchlist.hit + '/' + c.watchlist.max + ' watchlist \u00b7 ' + c.setAside + ' set aside: ' + parts });
   }
 
   function controls() {
@@ -786,8 +812,11 @@
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
+    shell.appendChild(checksumStrip());
     shell.appendChild(lede());
     if (state.tab === 'pre-token') shell.appendChild(validationStrip());
+    if (state.tab === 'pre-token') shell.appendChild(ablationTable());
+    if (state.tab === 'pre-token') shell.appendChild(coverageStrip());
     if (state.tab === 'pre-token') shell.appendChild(moversStrip());
     shell.appendChild(controls());
     if (state.tab === 'pre-token' && state.compareView && state.compare.length >= 1) shell.appendChild(compareView());
