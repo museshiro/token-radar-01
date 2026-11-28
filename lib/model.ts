@@ -1,4 +1,4 @@
-// The token radar's model, radar-3: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, radar-4: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and may add
 // pre-token protocols below the watchlist floor: the early rows the radar exists to find. A protocol is
@@ -23,15 +23,23 @@
 // largest protocols are compressed and the tail is lifted, which is what the traded tokens show.
 // The calibration prices at the 40th percentile of the comps, so 60% of comparable traded tokens
 // exceed the level the radar claims: a pre-token protocol has not yet proven a token market.
+// radar-4 keeps this curve exactly: every alternative tried against it (a jointly fitted
+// multivariate curve, a robust Theil-Sen slope, recency weighting, a listing-era trend,
+// category offsets, outlier trimming) did worse on leave-one-out, or better on one
+// walk-forward fold and worse on the other, so none of them earned its way in.
 //
-// Every row also carries a verdict and the numbers behind it. The farm value is the reader's
-// expected share of the airdrop pool: the implied value times the drop share, times the launch
-// odds, split among the farmers the TVL implies (TVL divided by the average deposit). The farm
-// cost is the gas for a month of farming, about $16 ($8 to set up, $2 a week); the hour of time
-// the plan takes is stated beside it, not priced, because the reader's time is their own. Farm
-// when the net clears $50, marginal when it clears $0, skip when it does not. The launch odds
-// come from a logistic model fitted to the snapshot (see lib/validate.ts). No protocol name is
-// ever special-cased: the same functions score every row.
+// Every row also carries a verdict and the numbers behind it, as an explicit decomposition:
+// the expected pool is the implied value times the drop share, times the launch odds —
+// size x odds x share — and the farm value is that pool split among the farmers the TVL
+// implies (TVL divided by the average deposit). The farm cost is the gas for a month of
+// farming, about $16 ($8 to set up, $2 a week); the plan's active time is about 70 minutes
+// a month (15 to set up, 10 a week, 10 to claim, 5 to log), 15 more on a second chain, so
+// every row states its net per hour and the deposit that breaks even on gas, and the deposit
+// that clears $25 an hour. Farm when the net clears $50, marginal when it clears $0, skip
+// when it does not. The launch odds come from a logistic model fitted to the snapshot
+// (see lib/validate.ts). No protocol name is ever special-cased: the same functions score
+// every row. Every row's rank also carries its band over 200 bootstrap refits of the comps
+// curve, so a rank the data cannot pin down shows as a wide band, not a false precision.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -98,7 +106,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -106,7 +114,8 @@ export const EARLY_ROWS = 160;
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
 
-/** The validation numbers the dashboard prints, all leave-one-out from the snapshot (lib/validate.ts). */
+/** The validation numbers the dashboard prints, all leave-one-out from the snapshot
+ *  (lib/validate.ts), plus the two walk-forward folds beside them. */
 export interface Validation {
   comps: number;
   loo_miss: number;
@@ -125,6 +134,14 @@ export interface Validation {
   launch_total: number;
   launch_traded: number;
   launch_pretoken: number;
+  wf_a_miss: number;
+  wf_a_bias: number;
+  wf_a_n_train: number;
+  wf_a_n_test: number;
+  wf_b_miss: number;
+  wf_b_bias: number;
+  wf_b_n_train: number;
+  wf_b_n_test: number;
 }
 
 /** The launch model the dashboard scores with: a logistic regression's weights and the
@@ -191,10 +208,17 @@ export interface BoardRow {
   farm_net_usd: number;
   range_lo_usd: number;
   range_hi_usd: number;
+  rank_lo: number;
+  rank_hi: number;
+  expected_pool_usd: number;
+  farmers: number;
+  farm_per_hour_usd: number;
+  break_even_deposit_usd: number | null;
+  clear25_deposit_usd: number | null;
   farm_steps: string[];
 }
 
-/** The dashboard's compact view of one row, with farm plans generated in the page. */
+/** The dashboard's compact view of one row, with the farm plan carried from board.json. */
 export interface RadarRow {
   rank: number;
   slug: string;
@@ -217,6 +241,14 @@ export interface RadarRow {
   farm_net_usd: number;
   range_lo_usd: number;
   range_hi_usd: number;
+  rank_lo: number;
+  rank_hi: number;
+  expected_pool_usd: number;
+  farmers: number;
+  farm_per_hour_usd: number;
+  break_even_deposit_usd: number | null;
+  clear25_deposit_usd: number | null;
+  farm_steps: string[];
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -299,16 +331,37 @@ export function launchOdds(p: SnapshotProtocol, asOf: string, launch: LaunchMode
   return 1 / (1 + Math.exp(-s));
 }
 
+/** The plan's active time in hours: 15 minutes to set up, 10 minutes a week, 10 to claim,
+ *  5 to log, 15 more to set up a second chain. The same minutes the farm steps state. */
+export function farmHours(multiChain: boolean): number {
+  return (15 + 40 + 10 + 5 + (multiChain ? 15 : 0)) / 60;
+}
+
 /** The farm economics of one row: the reader's expected share of the airdrop pool, the cost of a
  *  month of farming, and the verdict that follows. The pool is the implied value times the drop
- *  share, times the launch odds, split among the farmers the TVL implies at the average deposit.
- *  The cost is gas only; the hour of time the plan takes is stated beside the verdict, not priced. */
-export function verdictFor(implied: number, odds: number, tvl: number, model: ModelConstants): { verdict: Verdict; farmValue: number; farmNet: number; farmers: number } {
+ *  share, times the launch odds — size x odds x share — split among the farmers the TVL implies
+ *  at the average deposit. The cost is gas only. The net per hour prices the plan's active time,
+ *  and the break-even deposit is the deposit at which the expected share exactly covers the gas;
+ *  the clear-$25 deposit is the deposit at which the net clears $25 an hour. Both are null when
+ *  the launch odds are zero, because no deposit then breaks even. Farm when the net clears $50,
+ *  marginal when it clears $0, skip when it does not. */
+export function verdictFor(
+  implied: number,
+  odds: number,
+  tvl: number,
+  model: ModelConstants,
+  multiChain = false,
+): { verdict: Verdict; farmValue: number; farmNet: number; farmers: number; expectedPool: number; perHour: number; breakEven: number | null; clear25: number | null } {
   const farmers = Math.max(1, Math.round(tvl / model.avg_deposit_usd));
-  const farmValue = (implied * model.drop_share * odds * model.avg_deposit_usd) / Math.max(1, tvl);
+  const expectedPool = implied * model.drop_share * odds;
+  const farmValue = (expectedPool * model.avg_deposit_usd) / Math.max(1, tvl);
   const farmNet = farmValue - model.farm_cost_usd;
   const verdict: Verdict = farmNet >= model.farm_threshold_usd ? 'farm' : farmNet >= 0 ? 'marginal' : 'skip';
-  return { verdict, farmValue, farmNet, farmers };
+  const hours = farmHours(multiChain);
+  const perHour = farmNet / hours;
+  const breakEven = odds > 0 ? Math.round((model.farm_cost_usd * Math.max(1, tvl)) / (implied * model.drop_share * odds)) : null;
+  const clear25 = odds > 0 ? Math.round(((model.farm_cost_usd + 25 * hours) * Math.max(1, tvl)) / (implied * model.drop_share * odds)) : null;
+  return { verdict, farmValue, farmNet, farmers, expectedPool, perHour, breakEven, clear25 };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -404,7 +457,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants, validation
   const scored = [...chosen.values()].map((p) => {
     const { implied, growthPct, growthMult, maturityMult, chainsMult, age } = impliedValue(p, snapshot.as_of, model);
     const odds = launchOdds(p, snapshot.as_of, launch);
-    const econ = verdictFor(implied, odds, p.tvl_usd, model);
+    const econ = verdictFor(implied, odds, p.tvl_usd, model, p.chains.length >= 2);
     return { p, implied, growthPct, growthMult, maturityMult, chainsMult, age, odds, econ };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -439,6 +492,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants, validation
     farm_net_usd: Math.round(s.econ.farmNet * 100) / 100,
     range_lo_usd: Math.max(1, Math.round(s.implied * validation.p25_factor)),
     range_hi_usd: Math.max(1, Math.round(s.implied * validation.p75_factor)),
+    // Rank band: main.ts replaces the point rank with the 200-refit band; a board built
+    // without it still carries a band, the rank itself, rather than nothing.
+    rank_lo: i + 1,
+    rank_hi: i + 1,
+    expected_pool_usd: Math.round(s.econ.expectedPool * 100) / 100,
+    farmers: s.econ.farmers,
+    farm_per_hour_usd: Math.round(s.econ.perHour * 100) / 100,
+    break_even_deposit_usd: s.econ.breakEven,
+    clear25_deposit_usd: s.econ.clear25,
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
@@ -579,7 +641,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
-/** A board row's compact form for data.js, with the farm plan generated in the page. */
+/** A board row's compact form for data.js, with the farm plan carried from board.json. */
 export function radarRow(row: BoardRow, watchlist: boolean): RadarRow {
   return {
     rank: row.rank,
@@ -603,6 +665,14 @@ export function radarRow(row: BoardRow, watchlist: boolean): RadarRow {
     farm_net_usd: row.farm_net_usd,
     range_lo_usd: row.range_lo_usd,
     range_hi_usd: row.range_hi_usd,
+    rank_lo: row.rank_lo,
+    rank_hi: row.rank_hi,
+    expected_pool_usd: row.expected_pool_usd,
+    farmers: row.farmers,
+    farm_per_hour_usd: row.farm_per_hour_usd,
+    break_even_deposit_usd: row.break_even_deposit_usd,
+    clear25_deposit_usd: row.clear25_deposit_usd,
+    farm_steps: row.farm_steps,
   };
 }
 
